@@ -6,6 +6,7 @@ from datetime import datetime
 import requests
 import supabase_client as supa
 from .printer import lire_imprimante
+from ..dnp_lock import PortOccupeParKapsule
 from .system import lire_processus, lire_wifi, lire_wifi_signal, lire_disque, lire_appareil_photo, lire_versions
 
 
@@ -40,8 +41,32 @@ def _lire_imprimante_safe():
         return result
     except concurrent.futures.TimeoutError:
         return _PRINTER_LAST_OK[0] or _PRINTER_NULL.copy()
+    except PortOccupeParKapsule:
+        return _lecture_pendant_impression_kapsule()
     except Exception:
         return _PRINTER_LAST_OK[0] or _PRINTER_NULL.copy()
+
+
+def _lecture_pendant_impression_kapsule():
+    """v1.0.28.33 : Kapsule imprime et tient le port DNP (mutex partage),
+    l'agent n'a donc RIEN lu ce cycle-ci.
+
+    On republie la derniere lecture uniquement si elle etait saine (code dans
+    CODES_NORMAUX) : nom, compteur et capacite restent affiches sur le
+    dashboard. Si elle ne l'etait pas ("Imprimante deconnectee", "Lecture
+    impossible", code d'erreur...), on retire le statut : la rejouer
+    compterait une seconde fois une lecture unique et pourrait confirmer une
+    alerte critique (IMPRIMANTE_DECONNECT_CONFIRMATION_TICKS = 2) sans
+    deuxieme preuve. Statut None = ni alerte, ni resolution."""
+    from ..alertes.constants import CODES_NORMAUX
+    derniere = _PRINTER_LAST_OK[0]
+    if not derniere:
+        return _PRINTER_NULL.copy()
+    res = dict(derniere)
+    if res.get("imprimante_statut_code") not in CODES_NORMAUX:
+        res["imprimante_statut"] = None
+        res["imprimante_statut_code"] = None
+    return res
 
 
 def collecter_donnees():

@@ -14,7 +14,7 @@ from ..alertes.constants import (
     get_media_capacity, get_printer_dll, KAPSULE_PORT_ALLOWED_DLLS,
     dll_probe_rank, STATUS_CODES_TRUSTED_DLLS, ecarter_ports_ambigus,
 )
-from ..dnp_lock import DNP_PORT_LOCK
+from ..dnp_lock import DNP_PORT_LOCK, port_dnp_partage, PortOccupeParKapsule
 from ..dnp_dll import load_dll, call_optional, read_media_counter
 
 
@@ -171,7 +171,13 @@ def lire_imprimante():
         # entrer en conflit avec le PrinterCounterWatcher (qui poll toutes
         # les 3s). Sans ce lock : le collecteur echoue PortInitialize quand
         # le port est deja pris -> fausse alerte 'Imprimante deconnectee'.
-        with DNP_PORT_LOCK:
+        # v1.0.28.33 : + mutex partage avec Kapsule (cf. dnp_lock). Port
+        # tenu par une impression Kapsule -> PortOccupeParKapsule, que le
+        # heartbeat transforme en "derniere lecture valide". Surtout pas
+        # "Imprimante deconnectee", qui declencherait l'alerte critique.
+        with DNP_PORT_LOCK, port_dnp_partage() as port_libre:
+            if not port_libre:
+                raise PortOccupeParKapsule()
             # Tester chaque port — prendre celle qui répond (pas 0x80000000).
             # v1.0.28.30 : chaque imprimante est interrogee avec SA DLL.
             h_port = -1
@@ -367,6 +373,10 @@ def lire_imprimante():
         from monitoring.coupe_2pouces.coupe import est_coupe_active
         result["mode_coupe"] = "Coupe activée" if est_coupe_active() else "Coupe désactivée"
 
+    except PortOccupeParKapsule:
+        # Pas une erreur : remonte au heartbeat, qui garde la derniere
+        # lecture valide (cf. _lire_imprimante_safe).
+        raise
     except Exception as e:
         result["imprimante_statut"] = f"Erreur: {e}"
 

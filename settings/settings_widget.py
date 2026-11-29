@@ -795,7 +795,14 @@ class SettingsWidget(QWidget):
 
         # Lancer l'installeur en mode silencieux (pas de fenêtres, pas de questions)
         if platform.system() == "Windows" and path.endswith((".exe", ".msi")):
-            subprocess.Popen([path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"], shell=True)
+            # env propre : voir process_env.py (sinon le nouvel agent ne
+            # demarre plus apres la mise a jour, "Failed to load Python DLL").
+            from process_env import environnement_propre
+            subprocess.Popen(
+                [path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+                shell=True,
+                env=environnement_propre(),
+            )
         else:
             print(f"[MAJ] Fichier téléchargé : {path}")
 

@@ -236,7 +236,20 @@ def desactiver_au_demarrage():
     Pourquoi inconditionnel : la veille DS620 ne doit JAMAIS etre active sur
     les bornes Memento. Si l'imprimante a perdu son reglage (firmware update,
     debranche/rebranche), on le restaure transparently au prochain demarrage
-    de l'agent."""
+    de l'agent.
+
+    v1.0.28.33 : sous DNP_PORT_LOCK + mutex partage avec Kapsule (cf.
+    dnp_lock). Si Kapsule imprime a cet instant, on ne touche a rien : le
+    reglage sera reapplique au prochain demarrage de l'agent."""
+    from .dnp_lock import DNP_PORT_LOCK, port_dnp_partage
+    with DNP_PORT_LOCK, port_dnp_partage() as port_libre:
+        if not port_libre:
+            logging.info("printer_standby: port tenu par Kapsule, skip")
+            return
+        _desactiver_au_demarrage()
+
+
+def _desactiver_au_demarrage():
     try:
         current = lire_standby_time()
         if current is None:

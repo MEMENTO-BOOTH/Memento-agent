@@ -445,10 +445,16 @@ class MonitoringEngine(QThread):
             print(f"[MAJ] Téléchargé: {tmp.name} ({os.path.getsize(tmp.name)} octets)")
 
             # Lancer l'installeur silencieusement (/VERYSILENT pour Inno Setup)
-            print(f"[MAJ] Installation silencieuse...")
+            # env=environnement_propre() : sans ca, l'installeur (puis le
+            # watchdog et le nouvel agent qu'il relance) herite des variables
+            # PyInstaller de cet agent et le nouvel agent ne demarre plus
+            # ("Failed to load Python DLL"). Cf. process_env.py.
+            from process_env import environnement_propre
+            self._log_maj(f"[MAJ] Lancement de l'installeur {os.path.basename(tmp.name)}")
             subprocess.Popen(
                 [tmp.name, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
                 shell=True,
+                env=environnement_propre(),
             )
 
         except Exception as e:

@@ -111,6 +111,33 @@ Filename: "taskkill"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden; Ru
 var
   ResultCode: Integer;
 
+// v1.0.28.33 : lpValue = 0 (pointeur NULL) supprime la variable.
+function SetEnvironmentVariableW(lpName: String; lpValue: Cardinal): Boolean;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+// Bug 18/11/2026 (MB-37 Barrilet + 6 bornes) : l'auto-update est lance par
+// l'agent, donc ce Setup herite des variables internes PyInstaller de
+// l'ancien agent (_PYI_ARCHIVE_FILE, _PYI_APPLICATION_HOME_DIR...). Le
+// watchdog et l'agent lances par [Run] en heritaient a leur tour, et le
+// nouvel agent cherchait python314.dll dans le _MEI de l'ancien (supprime)
+// -> "Failed to load Python DLL", agent mort jusqu'au redemarrage du PC.
+// On les retire du process Setup avant toute entree [Run]. Indispensable
+// tant que des bornes lancent la mise a jour depuis une version <= 1.0.28.32.
+procedure NettoyerEnvironnementPyInstaller();
+begin
+  SetEnvironmentVariableW('_PYI_ARCHIVE_FILE', 0);
+  SetEnvironmentVariableW('_PYI_APPLICATION_HOME_DIR', 0);
+  SetEnvironmentVariableW('_PYI_PARENT_PROCESS_LEVEL', 0);
+  SetEnvironmentVariableW('_PYI_SPLASH_IPC', 0);
+  SetEnvironmentVariableW('_MEIPASS2', 0);
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  NettoyerEnvironnementPyInstaller();
+  Result := True;
+end;
+
 procedure CleanRegistry();
 begin
   RegDeleteKeyIncludingSubkeys(HKCU, 'Software\MementoAgent');

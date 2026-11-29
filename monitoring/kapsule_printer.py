@@ -73,7 +73,21 @@ def _parse_ts(raw):
 
 
 def read_media_counter(now=None):
-    """Retourne le compteur papier publie par Kapsule, ou None.
+    """Compteur publie par Kapsule, ou None. Cf. read_media_counter_mesure."""
+    return read_media_counter_mesure(now)[0]
+
+
+def read_media_counter_mesure(now=None):
+    """Comme read_media_counter, mais retourne (compteur, heure_de_mesure).
+
+    v1.0.28.33 : l'heure est celle ou KAPSULE a lu l'imprimante
+    (printer_counter_at), pas celle ou l'agent lit le fichier. Kapsule ne
+    rafraichit qu'environ toutes les 15 s et pas pendant une impression : une
+    valeur mesuree avant la deadline d'un paiement ne doit pas passer pour
+    un releve pris apres (fausse alerte). heure_de_mesure = None si Kapsule
+    ne date pas sa mesure.
+
+    Retourne le compteur papier publie par Kapsule, ou None.
 
     None quand : fichier absent, JSON illisible, champ absent (Kapsule pas
     encore a jour -> retrocompatible), valeur <= 0 (bug veille DNP, cf.
@@ -105,7 +119,7 @@ def read_media_counter(now=None):
             # Meme filtre que la lecture DLL : 0 ou negatif = imprimante en
             # veille ou lecture aberrante, surtout pas une vraie valeur.
             if counter <= 0:
-                return None
+                return None, None
 
             # Si Kapsule date sa mesure, on refuse une valeur trop vieille.
             # Sans date, on accepte (Kapsule reecrit health.json en continu).
@@ -114,8 +128,8 @@ def read_media_counter(now=None):
                 ref = now or datetime.now(timezone.utc)
                 age = (ref - ts).total_seconds()
                 if age > MAX_AGE_SECONDS or age < -MAX_AGE_SECONDS:
-                    return None
-            return counter
+                    return None, None
+            return counter, ts
     except Exception:
         pass
-    return None
+    return None, None

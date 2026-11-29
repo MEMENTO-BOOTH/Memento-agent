@@ -71,6 +71,9 @@ def make_watcher(printer):
     w._tick_count = 0
     w._boot_logged = True  # skip le log boot dans les tests
     w._tick_log_interval = 20
+    # v1.0.28.33 : une feuille = un paiement (pas d'amorce Supabase en test)
+    w._niveau_attribue = None
+    w._niveau_amorce = True
     return w
 
 
@@ -239,7 +242,9 @@ def test_bug1_feuilles_apres_not_null_when_dll_dead():
     w = make_watcher(printer)
 
     # Historique avec une derniere valeur connue (lecture precedente reussie)
-    last_known_ts = datetime.now(timezone.utc) - timedelta(seconds=300)
+    # v1.0.28.33 : la valeur de repli doit avoir ete lue APRES la deadline
+    # (paiement + 180 s) pour valoir preuve.
+    last_known_ts = datetime.now(timezone.utc) - timedelta(seconds=5)
     w._history.append((last_known_ts, 150))  # derniere valeur connue = 150
 
     # Tx paye il y a > 180s -> deadline depassee
@@ -400,13 +405,465 @@ def test_pas_de_preuve_pas_accusation():
 
     # Et des que le compteur redevient lisible, la detection reprend :
     # la meme transaction doit alors etre traitee normalement.
-    w._history.append((now - timedelta(seconds=300), 150))
+    w._history.append((now - timedelta(seconds=5), 150))  # releve apres la deadline
     w.tick()
     accusations = [p for p in patches
                    if p[1].get("anomalie_impression") == "non_delivree"]
     assert accusations, "avec une donnee de compteur, l'accusation doit repartir"
     assert accusations[0][1].get("feuilles_apres") == 150
     print("[OK] test_pas_de_preuve_pas_accusation : silence sans compteur, detection des qu'il revient")
+
+
+# ===========================================================================
+#  v1.0.28.33 : une feuille = un paiement, y compris d'un tick a l'autre
+# ===========================================================================
+
+def _marques(patches):
+    return [p[0] for p in patches if p[1].get("impression_verifiee_papier")]
+
+
+def _alertes(patches):
+    return [p[0] for p in patches if p[1].get("_alerte") == "non_delivree"]
+
+
+def test_mb50_22_11_meme_feuille_deux_paiements():
+    """Rejeu du 22/11/2026 sur MB-50 (carte ••2406) : 3 paiements, 2 feuilles.
+    Avant le fix, la feuille 427->426 validait le 2e paiement a un tick puis
+    le 3e au tick suivant -> paiement sans photo valide, aucune alerte."""
+    printer = FakePrinter(initial=428)
+    w = make_watcher(printer)
+    now = datetime.now(timezone.utc)
+
+    # Tick 1 : paiement 1 (feuilles_avant 428), sa feuille sort -> 427.
+    tx1 = {"id": "tx-1", "paiement_at": iso_utc(now - timedelta(seconds=150)), "feuilles_avant": 428}
+    tx2 = {"id": "tx-2", "paiement_at": iso_utc(now - timedelta(seconds=100)), "feuilles_avant": 427}
+    tx3 = {"id": "tx-3", "paiement_at": iso_utc(now - timedelta(seconds=30)), "feuilles_avant": 427}
+    patches = []
+    state = install_fakes(w, [tx1], patches)
+    printer.drop(1)                      # 427
+    w.tick()
+    assert _marques(patches) == ["tx-1"], patches
+
+    # Paiements 2 et 3 enregistres alors que le compteur est encore a 427.
+    state["pending"] += [tx2, tx3]
+    w.tick()
+    assert _marques(patches) == ["tx-1"], "aucune feuille sortie, rien a valider"
+
+    # Une seule feuille sort (celle du paiement 3 en realite) -> 426.
+    printer.drop(1)                      # 426
+    w.tick()
+    w.tick()                             # tick suivant : c'est la que le bug frappait
+    assert _marques(patches) == ["tx-1", "tx-2"], f"une seule feuille = un seul paiement, got {_marques(patches)}"
+
+    # Deadline du dernier paiement depassee sans 2e feuille -> alerte.
+    tx3["paiement_at"] = iso_utc(datetime.now(timezone.utc) - timedelta(seconds=200))
+    w.tick()
+    assert _alertes(patches) == ["tx-3"], f"le paiement en trop doit etre signale, got {patches}"
+    print("[OK] test_mb50_22_11_meme_feuille_deux_paiements : 3 paiements / 2 feuilles -> 1 alerte")
+
+
+def test_rafale_toutes_les_feuilles_sortent_en_plusieurs_ticks():
+    """Non-regression : 3 paiements au meme feuilles_avant, 3 feuilles qui
+    sortent une par une sur 3 ticks -> 3 validations, aucune alerte."""
+    printer = FakePrinter(initial=100)
+    w = make_watcher(printer)
+    now = datetime.now(timezone.utc)
+    pending = [{"id": f"tx-{c}", "paiement_at": iso_utc(now - timedelta(seconds=30 - i)),
+                "feuilles_avant": 100} for i, c in enumerate("ABC")]
+    patches = []
+    install_fakes(w, pending, patches)
+    for _ in range(3):
+        printer.drop(1)
+        w.tick()
+    assert _marques(patches) == ["tx-A", "tx-B", "tx-C"], _marques(patches)
+    assert not _alertes(patches)
+    apres = {p[0]: p[1]["feuilles_apres"] for p in patches if p[1].get("impression_verifiee_papier")}
+    assert apres == {"tx-A": 99, "tx-B": 98, "tx-C": 97}, apres
+    print("[OK] test_rafale_toutes_les_feuilles_sortent_en_plusieurs_ticks")
+
+
+def test_nouveau_rouleau_reinitialise_le_niveau():
+    """Apres un changement de rouleau (compteur qui remonte), l'ancien niveau
+    attribue ne doit pas bloquer la validation des nouveaux paiements."""
+    printer = FakePrinter(initial=700)
+    w = make_watcher(printer)
+    w._niveau_attribue = 12             # fin de l'ancien rouleau
+    now = datetime.now(timezone.utc)
+    patches = []
+    install_fakes(w, [{"id": "tx-N", "paiement_at": iso_utc(now - timedelta(seconds=20)),
+                       "feuilles_avant": 700}], patches)
+    printer.drop(1)
+    w.tick()
+    assert _marques(patches) == ["tx-N"], patches
+    print("[OK] test_nouveau_rouleau_reinitialise_le_niveau")
+
+
+def test_amorce_apres_redemarrage():
+    """Agent relance au milieu d'une rafale : l'amorce Supabase reprend le
+    dernier niveau attribue (426) et la feuille 427->426 n'est pas redonnee."""
+    printer = FakePrinter(initial=426)
+    w = make_watcher(printer)
+    w._niveau_amorce = False
+    appels = []
+
+    def fake_amorce():
+        appels.append(1)
+        w._niveau_amorce = True
+        w._niveau_attribue = 426
+    w._amorcer_niveau_attribue = fake_amorce
+    now = datetime.now(timezone.utc)
+    patches = []
+    install_fakes(w, [{"id": "tx-3", "paiement_at": iso_utc(now - timedelta(seconds=30)),
+                       "feuilles_avant": 427}], patches)
+    w.tick()
+    w.tick()
+    assert appels == [1], "amorce une seule fois"
+    assert not _marques(patches), f"feuille deja attribuee avant le redemarrage, got {patches}"
+    print("[OK] test_amorce_apres_redemarrage")
+
+
+def test_redemarrage_releve_tardif_pas_de_fausse_alerte():
+    """Cas trouve en relecture : agent arrete ~1 min. A paie, sa feuille
+    sort (101->100), B paie. Au redemarrage, pas d'historique : les deux
+    feuilles_avant sont pris sur counter_now=100, celui de A APRES sa propre
+    feuille. Puis la feuille de B sort (99). Les deux ont leur photo : aucune
+    alerte ne doit partir."""
+    printer = FakePrinter(initial=100)
+    w = make_watcher(printer)
+    now = datetime.now(timezone.utc)
+    tx_a = {"id": "tx-A", "paiement_at": iso_utc(now - timedelta(seconds=60)), "feuilles_avant": None}
+    tx_b = {"id": "tx-B", "paiement_at": iso_utc(now - timedelta(seconds=40)), "feuilles_avant": None}
+    patches = []
+    install_fakes(w, [tx_a, tx_b], patches)
+    w.tick()                                  # snapshots tardifs a 100
+    printer.drop(1)                           # feuille de B -> 99
+    w.tick()
+    w.tick()
+    tx_a["paiement_at"] = iso_utc(datetime.now(timezone.utc) - timedelta(seconds=250))
+    tx_b["paiement_at"] = iso_utc(datetime.now(timezone.utc) - timedelta(seconds=230))
+    w.tick()
+    assert not _alertes(patches), f"aucune fausse alerte, got {patches}"
+    print("[OK] test_redemarrage_releve_tardif_pas_de_fausse_alerte")
+
+
+def test_historique_garde_la_valeur_d_avant_le_trou():
+    """Apres un long trou de lecture (veille, impression Kapsule), la derniere
+    valeur d'avant le trou reste dans l'historique : un paiement fait pendant
+    le trou est releve sur cette valeur, pas sur counter_now."""
+    printer = FakePrinter(initial=100)
+    w = make_watcher(printer)
+    vieux = datetime.now(timezone.utc) - timedelta(minutes=30)
+    w._history.append((vieux, 100))
+    now = datetime.now(timezone.utc)
+    pa = now - timedelta(seconds=60)          # paye pendant le trou
+    patches = []
+    install_fakes(w, [{"id": "tx-T", "paiement_at": iso_utc(pa), "feuilles_avant": None}], patches)
+    printer.drop(1)                           # sa feuille est deja sortie (99)
+    w.tick()
+    avant = [p[1]["feuilles_avant"] for p in patches if "feuilles_avant" in p[1] and p[0] == "tx-T"]
+    assert avant and avant[0] == 100, f"releve sur la valeur d'avant le trou, got {avant}"
+    assert _marques(patches) == ["tx-T"], patches
+    print("[OK] test_historique_garde_la_valeur_d_avant_le_trou")
+
+
+# ===========================================================================
+#  v1.0.28.33 : cas de fausse alerte trouves en relecture (simulations)
+# ===========================================================================
+
+def test_releve_avant_deadline_ne_prouve_rien():
+    """Kapsule tient le port pendant qu'il imprime la photo : compteur
+    illisible au tick de la deadline. La derniere valeur d'historique date
+    d'avant l'impression : elle ne prouve pas que la photo n'est pas sortie."""
+    printer = FakePrinterDead()
+    w = make_watcher(printer)
+    now = datetime.now(timezone.utc)
+    pa = now - timedelta(seconds=185)
+    w._history.append((pa - timedelta(seconds=1), 100))
+    w._history.append((now - timedelta(seconds=20), 100))   # avant la deadline (now-5)
+    patches = []
+    install_fakes(w, [{"id": "tx-K", "paiement_at": iso_utc(pa), "feuilles_avant": 100}], patches)
+    w.tick()
+    assert not _alertes(patches), f"pas d'accusation sur un releve d'avant la deadline, got {patches}"
+    print("[OK] test_releve_avant_deadline_ne_prouve_rien")
+
+
+def test_nouveau_rouleau_pendant_un_trou():
+    """Fin de rouleau (dernier releve 1), trou > 10 min, nouveau rouleau 700,
+    un client paie pendant le changement, sa photo sort (699) : aucune alerte."""
+    printer = FakePrinter(initial=700)
+    w = make_watcher(printer)
+    w._history.append((datetime.now(timezone.utc) - timedelta(minutes=30), 1))
+    now = datetime.now(timezone.utc)
+    tx = {"id": "tx-R", "paiement_at": iso_utc(now - timedelta(seconds=60)), "feuilles_avant": None}
+    patches = []
+    install_fakes(w, [tx], patches)
+    w.tick()                    # 1re lecture 700 : nouveau rouleau
+    printer.drop(1)
+    w.tick()
+    tx["paiement_at"] = iso_utc(datetime.now(timezone.utc) - timedelta(seconds=200))
+    w.tick()
+    # Paiement fait pendant le changement : impossible de savoir sur quel
+    # rouleau il a ete releve -> ni validation ni accusation (jamais de
+    # fausse alerte).
+    assert not _alertes(patches), patches
+    print("[OK] test_nouveau_rouleau_pendant_un_trou")
+
+
+def test_releve_sur_ancien_rouleau_photo_sur_le_nouveau():
+    """Paiement releve a 1 juste avant le changement de rouleau, photo
+    imprimee apres (700 -> 699) : validee, pas d'alerte."""
+    printer = FakePrinter(initial=1)
+    w = make_watcher(printer)
+    now = datetime.now(timezone.utc)
+    tx = {"id": "tx-O", "paiement_at": iso_utc(now - timedelta(seconds=30)), "feuilles_avant": None}
+    w._history.append((now - timedelta(seconds=40), 1))
+    patches = []
+    install_fakes(w, [tx], patches)
+    w.tick()                    # feuilles_avant = 1
+    printer._counter = 700
+    w.tick()
+    printer.drop(1)
+    w.tick()
+    assert _marques(patches) == ["tx-O"], patches
+    assert not _alertes(patches)
+    print("[OK] test_releve_sur_ancien_rouleau_photo_sur_le_nouveau")
+
+
+def test_tardif_ne_bloque_pas_les_suivants():
+    """A releve tardivement (apres sa propre feuille) ne doit pas bloquer B,
+    releve correctement, dont la feuille est sortie : B valide, aucune alerte."""
+    printer = FakePrinter(initial=99)
+    w = make_watcher(printer)
+    now = datetime.now(timezone.utc)
+    w._history.append((now - timedelta(seconds=50), 100))
+    tx_a = {"id": "tx-A", "paiement_at": iso_utc(now - timedelta(seconds=120)), "feuilles_avant": None}
+    tx_b = {"id": "tx-B", "paiement_at": iso_utc(now - timedelta(seconds=40)), "feuilles_avant": None}
+    patches = []
+    install_fakes(w, [tx_a, tx_b], patches)
+    w.tick()
+    assert "tx-B" in _marques(patches), patches
+    tx_a["paiement_at"] = iso_utc(datetime.now(timezone.utc) - timedelta(seconds=250))
+    w.tick()
+    assert not _alertes(patches), f"A tardif ne doit jamais etre accuse, got {patches}"
+    print("[OK] test_tardif_ne_bloque_pas_les_suivants")
+
+
+def test_lecture_parasite_ne_reouvre_pas_la_double_attribution():
+    """22/11 rejoue avec une lecture parasite 430 entre deux ticks : la meme
+    feuille ne doit toujours valider qu'un seul paiement."""
+    printer = FakePrinter(initial=427)
+    w = make_watcher(printer)
+    w._niveau_attribue = 427
+    now = datetime.now(timezone.utc)
+    pending = [
+        {"id": "tx-2", "paiement_at": iso_utc(now - timedelta(seconds=100)), "feuilles_avant": 427},
+        {"id": "tx-3", "paiement_at": iso_utc(now - timedelta(seconds=30)), "feuilles_avant": 427},
+    ]
+    patches = []
+    install_fakes(w, pending, patches)
+    printer.drop(1)             # 426
+    w.tick()
+    printer._counter = 430      # lecture parasite
+    w.tick()
+    printer._counter = 426
+    w.tick()
+    assert _marques(patches) == ["tx-2"], _marques(patches)
+    print("[OK] test_lecture_parasite_ne_reouvre_pas_la_double_attribution")
+
+
+def test_paiement_d_avant_le_redemarrage_jamais_accuse():
+    """Tx payee avant le demarrage du process (feuilles_avant ecrit par le
+    process precedent, peut-etre trop tard) : jamais d'alerte."""
+    printer = FakePrinter(initial=100)
+    w = make_watcher(printer)
+    w._demarrage_utc = datetime.now(timezone.utc)
+    pa = w._demarrage_utc - timedelta(seconds=200)
+    patches = []
+    install_fakes(w, [{"id": "tx-P", "paiement_at": iso_utc(pa), "feuilles_avant": 100}], patches)
+    w.tick()
+    assert not _alertes(patches), patches
+    print("[OK] test_paiement_d_avant_le_redemarrage_jamais_accuse")
+
+
+def test_rouleau_entame_remis_pas_de_fausse_alerte():
+    """Rouleau a 350 remplace par un rouleau a 400 (+50 seulement). Avant le
+    fix, l'ancien niveau restait en place et chaque paiement suivant etait
+    accuse a tort."""
+    printer = FakePrinter(initial=350)
+    w = make_watcher(printer)
+    w._niveau_attribue = 350
+    w._history.append((datetime.now(timezone.utc) - timedelta(seconds=60), 350))
+    printer._counter = 400
+    w.tick(); w.tick()                     # saut confirme : nouveau rouleau
+    now = datetime.now(timezone.utc)
+    txs = [{"id": f"tx-{i}", "paiement_at": iso_utc(now - timedelta(seconds=1)), "feuilles_avant": None} for i in range(2)]
+    patches = []
+    st = install_fakes(w, txs[:1], patches)
+    w.tick(); printer.drop(1); w.tick()
+    st["pending"].append(txs[1]); w.tick(); printer.drop(1); w.tick()
+    assert _marques(patches) == ["tx-0", "tx-1"], patches
+    assert not _alertes(patches)
+    print("[OK] test_rouleau_entame_remis_pas_de_fausse_alerte")
+
+
+class FakePrinterEndormie(FakePrinter):
+    """Port ouvert, compteur a 0 (RX1 endormie) -> lu comme None, raison 'veille'."""
+    derniere_lecture = "veille"
+
+    def read_counter_and_status(self):
+        return None, 0x10001
+
+
+def test_rx1_endormie_photo_jamais_envoyee_alerte():
+    """RX1 rendormie, photo jamais envoyee : la derniere valeur connue vaut
+    preuve (rien n'imprime), l'alerte doit partir."""
+    printer = FakePrinterEndormie(initial=100)
+    w = make_watcher(printer)
+    now = datetime.now(timezone.utc)
+    pa = now - timedelta(seconds=200)
+    w._history.append((pa - timedelta(seconds=30), 100))
+    patches = []
+    w._trou = False                        # derniere vraie valeur lue sans trou depuis
+    install_fakes(w, [{"id": "tx-Z", "paiement_at": iso_utc(pa), "feuilles_avant": 100}], patches)
+    for _ in range(19):
+        w.tick()
+    assert not _alertes(patches), "moins de 60 s de veille ne suffit pas"
+    w.tick()
+    assert _alertes(patches) == ["tx-Z"], patches
+    print("[OK] test_rx1_endormie_photo_jamais_envoyee_alerte")
+
+
+def test_veille_apres_un_trou_ne_prouve_rien():
+    """Port occupe (Kapsule imprime, la feuille sort pendant ce temps), puis
+    compteur a 0 : la valeur d'avant le trou ne prouve rien."""
+    printer = FakePrinterEndormie(initial=100)
+    w = make_watcher(printer)
+    now = datetime.now(timezone.utc)
+    pa = now - timedelta(seconds=200)
+    w._history.append((pa - timedelta(seconds=30), 100))
+    w._trou = True                         # un tick 'occupe' a eu lieu depuis
+    patches = []
+    install_fakes(w, [{"id": "tx-V", "paiement_at": iso_utc(pa), "feuilles_avant": 100}], patches)
+    for _ in range(25):
+        w.tick()
+    assert not _alertes(patches), patches
+    print("[OK] test_veille_apres_un_trou_ne_prouve_rien")
+
+
+def test_saut_non_confirme_n_est_pas_une_preuve():
+    """Une lecture parasite au tick de la deadline ne doit pas etre remplacee
+    par l'ancienne valeur et servir de preuve (la feuille vient de sortir)."""
+    printer = FakePrinter(initial=99)
+    w = make_watcher(printer)
+    now = datetime.now(timezone.utc)
+    pa = now - timedelta(seconds=183)
+    w._history.append((pa - timedelta(seconds=5), 100))
+    w._history.append((now - timedelta(seconds=10), 100))   # avant la deadline
+    printer._counter = 140                                   # parasite
+    patches = []
+    install_fakes(w, [{"id": "tx-S", "paiement_at": iso_utc(pa), "feuilles_avant": 100}], patches)
+    w.tick()
+    assert not _alertes(patches), patches
+    printer._counter = 99                                    # vraie valeur : feuille sortie
+    w.tick()
+    assert _marques(patches) == ["tx-S"] and not _alertes(patches), patches
+    print("[OK] test_saut_non_confirme_n_est_pas_une_preuve")
+
+
+def test_valeur_kapsule_mesuree_avant_deadline_pas_preuve():
+    """health.json : la valeur relue apres la deadline a ete MESUREE par
+    Kapsule avant (il ne rafraichit pas pendant une impression). Pas de
+    preuve -> pas d'alerte ; des que Kapsule publie une mesure posterieure
+    montrant la baisse, la tx est validee."""
+    printer = FakePrinter(initial=100)
+    w = make_watcher(printer)
+    now = datetime.now(timezone.utc)
+    pa = now - timedelta(seconds=185)
+    printer.derniere_mesure_at = pa + timedelta(seconds=150)   # avant la deadline
+    patches = []
+    install_fakes(w, [{"id": "tx-J", "paiement_at": iso_utc(pa), "feuilles_avant": 100}], patches)
+    w.tick()
+    assert not _alertes(patches), patches
+    printer.drop(1)
+    printer.derniere_mesure_at = now
+    w.tick()
+    assert _marques(patches) == ["tx-J"] and not _alertes(patches), patches
+    print("[OK] test_valeur_kapsule_mesuree_avant_deadline_pas_preuve")
+
+
+def test_meme_mesure_kapsule_relue_ne_confirme_pas_un_saut():
+    """health.json : une seule mesure aberrante relue a chaque tick (Kapsule
+    ne rafraichit que toutes les ~15 s) ne confirme pas un changement de
+    rouleau ; deux mesures distinctes, si."""
+    printer = FakePrinter(initial=300)
+    w = make_watcher(printer)
+    w._fetch_pending_transactions = lambda: []
+    t0 = datetime.now(timezone.utc)
+    printer.derniere_mesure_at = t0
+    w.tick()
+    printer._counter = 360
+    printer.derniere_mesure_at = t0 + timedelta(seconds=15)
+    w.tick(); w.tick(); w.tick()           # meme mesure relue 3 fois
+    assert w._history[-1][1] == 300, list(w._history)
+    printer.derniere_mesure_at = t0 + timedelta(seconds=30)
+    w.tick()                               # 2e mesure distincte : confirme
+    assert w._history[-1][1] == 360, list(w._history)
+    print("[OK] test_meme_mesure_kapsule_relue_ne_confirme_pas_un_saut")
+
+
+def test_fin_de_rouleau_pas_de_fausse_alerte():
+    """Derniere feuille du rouleau : compteur 1 -> 0. Un 0 en 'Fin de papier'
+    n'est pas une veille (lecture 'inconnu') : la derniere valeur connue (1)
+    ne doit pas faire accuser la photo qui vient de sortir."""
+    class FinPapier(FakePrinter):
+        derniere_lecture = "inconnu"
+
+        def read_counter_and_status(self):
+            return None, 0x10008
+    printer = FinPapier(initial=1)
+    w = make_watcher(printer)
+    now = datetime.now(timezone.utc)
+    pa = now - timedelta(seconds=200)
+    w._history.append((pa - timedelta(seconds=10), 1))
+    w._trou = False
+    patches = []
+    install_fakes(w, [{"id": "tx-F", "paiement_at": iso_utc(pa), "feuilles_avant": 1}], patches)
+    for _ in range(25):
+        w.tick()
+    assert not _alertes(patches), patches
+    print("[OK] test_fin_de_rouleau_pas_de_fausse_alerte")
+
+
+def test_lecture_parasite_isolee_ignoree():
+    """Une seule lecture aberrante (haute ou tres basse) n'entre pas dans
+    l'historique et ne compte pas comme une impression."""
+    printer = FakePrinter(initial=300)
+    w = make_watcher(printer)
+    events = []
+    w._post_event = lambda payload: (events.append(payload) or True)
+    w._fetch_pending_transactions = lambda: []
+    w.tick()
+    printer._counter = 340; w.tick()       # parasite haute
+    printer._counter = 300; w.tick()
+    printer._counter = 250; w.tick()       # parasite basse (-50)
+    printer._counter = 300; w.tick()
+    assert [v for _, v in w._history] == [300, 300, 300], list(w._history)
+    assert not [e for e in events if e.get("photos_sorties", 0) > 0], events
+    print("[OK] test_lecture_parasite_isolee_ignoree")
+
+
+def test_rouleau_plus_bas_historique_debloque():
+    """Rouleau plus bas remis (300 -> 120) : apres confirmation, l'historique
+    suit la nouvelle valeur au lieu de rester gele a 300."""
+    printer = FakePrinter(initial=300)
+    w = make_watcher(printer)
+    w._fetch_pending_transactions = lambda: []
+    w.tick()
+    printer._counter = 120
+    w.tick(); w.tick()
+    printer.drop(1); w.tick()
+    assert w._history[-1][1] == 119, list(w._history)
+    print("[OK] test_rouleau_plus_bas_historique_debloque")
 
 
 if __name__ == "__main__":
@@ -420,4 +877,25 @@ if __name__ == "__main__":
     test_bug_dnp_counter_zero_en_veille()
     test_bug_dnp_drop_garde_fou()
     test_pas_de_preuve_pas_accusation()
+    test_mb50_22_11_meme_feuille_deux_paiements()
+    test_rafale_toutes_les_feuilles_sortent_en_plusieurs_ticks()
+    test_nouveau_rouleau_reinitialise_le_niveau()
+    test_amorce_apres_redemarrage()
+    test_redemarrage_releve_tardif_pas_de_fausse_alerte()
+    test_historique_garde_la_valeur_d_avant_le_trou()
+    test_releve_avant_deadline_ne_prouve_rien()
+    test_nouveau_rouleau_pendant_un_trou()
+    test_releve_sur_ancien_rouleau_photo_sur_le_nouveau()
+    test_tardif_ne_bloque_pas_les_suivants()
+    test_lecture_parasite_ne_reouvre_pas_la_double_attribution()
+    test_paiement_d_avant_le_redemarrage_jamais_accuse()
+    test_rouleau_entame_remis_pas_de_fausse_alerte()
+    test_rx1_endormie_photo_jamais_envoyee_alerte()
+    test_veille_apres_un_trou_ne_prouve_rien()
+    test_saut_non_confirme_n_est_pas_une_preuve()
+    test_valeur_kapsule_mesuree_avant_deadline_pas_preuve()
+    test_meme_mesure_kapsule_relue_ne_confirme_pas_un_saut()
+    test_fin_de_rouleau_pas_de_fausse_alerte()
+    test_lecture_parasite_isolee_ignoree()
+    test_rouleau_plus_bas_historique_debloque()
     print("\nTous les tests OK !")

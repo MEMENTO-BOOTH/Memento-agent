@@ -32,19 +32,30 @@ from collections import deque
 
 import requests
 import supabase_client as supa
-from .dnp_lock import DNP_PORT_LOCK
+from .dnp_lock import DNP_PORT_LOCK, port_dnp_partage
 
 
 # --- Configuration ---------------------------------------------------
 FENETRE_VERIFICATION_S = 180          # 3 min max entre paiement et sortie papier
 HISTORIQUE_MAX_S = 600                # garder 10 min de compteur en RAM
-TX_LOOKBACK_S = 300                   # transactions a prendre en compte (5 min)
+# v1.0.28.33 : 5 -> 10 min. Une tx n'est accusee que sur un releve pris apres
+# sa deadline (180 s) : il faut lui laisser le temps d'en obtenir un quand le
+# compteur est illisible un moment (impressions Kapsule enchainees).
+TX_LOOKBACK_S = 600                   # transactions a prendre en compte (10 min)
 
 # Garde-fou contre les fausses baisses du compteur (cf. bug DNP veille=0).
 # DS620 imprime en ~10s/photo et on poll toutes les 3s -> drop physique max
 # par tick = 1 ou 2 photos. Au-dela, c'est un retour de veille / lecture
 # DLL aberrante -> on ignore (pas d'event printer_events).
 MAX_DROP_PER_TICK = 20
+# v1.0.28.33 : statuts DNP qui signifient "au repos" (cf. STATUS_MAP).
+STATUTS_VEILLE = {0x10001, 0x18000}
+# Lectures "veille" consecutives exigees (20 x 3 s = 60 s, plus long qu'une
+# impression) avant de tenir la derniere valeur connue pour une preuve.
+VEILLE_LECTURES_MIN = 20
+# v1.0.28.33 : lectures consecutives au meme niveau pour valider un saut du compteur
+# (changement de rouleau). 2 lectures = 6 s a 3 s par tick.
+SAUT_CONFIRMATIONS = 2
 
 
 # --- Localisation DLL et imprimante -----------------------------------
@@ -88,6 +99,10 @@ class _PrinterHandle:
         self.port = None
         # Log "DNP <modele> via <dll>" une seule fois, pas a chaque tick (3 s)
         self._dll_logged = False
+        # Raison de la derniere lecture (cf. read_counter_and_status).
+        self.derniere_lecture = "inconnu"
+        # Heure de la mesure quand elle n'est pas "maintenant" (health.json).
+        self.derniere_mesure_at = None
 
     def _candidats(self):
         """Liste triee des imprimantes DNP lisibles : [(nom, port, dll), ...].
@@ -252,8 +267,10 @@ class _PrinterHandle:
         if is_kapsule_borne():
             from . import kapsule_printer
             from .alertes.constants import KAPSULE_HEALTH_JSON_DLLS
-            counter = kapsule_printer.read_media_counter()
+            counter, mesure_at = kapsule_printer.read_media_counter_mesure()
             if counter is not None:
+                self.derniere_lecture = "ok"
+                self.derniere_mesure_at = mesure_at
                 return counter, None
             # health.json muet. Deux causes possibles, et elles n'appellent
             # pas la meme reponse :
@@ -268,9 +285,25 @@ class _PrinterHandle:
             #    puisqu'il ne sait pas l'ouvrir.
             cands = self._candidats()
             if not cands or cands[0][2] in KAPSULE_HEALTH_JSON_DLLS:
+                self.derniere_lecture = "inconnu"
                 return None, None
 
-        with DNP_PORT_LOCK:
+        # v1.0.28.33 : + mutex partage avec Kapsule (cf. dnp_lock). Si
+        # Kapsule tient le port (impression en cours), on saute la lecture :
+        # (None, None) est deja le cas "compteur illisible", gere partout.
+        # derniere_lecture (v1.0.28.33) dit POURQUOI le compteur manque :
+        #   "occupe"  : Kapsule imprime et tient le port -> une photo peut
+        #               etre en train de sortir, la derniere valeur connue ne
+        #               prouve rien ;
+        #   "veille"  : port ouvert, compteur a 0 = imprimante endormie, donc
+        #               rien n'est en train d'imprimer -> la derniere valeur
+        #               connue reste valable comme preuve (cf. phase 4).
+        self.derniere_lecture = "inconnu"
+        self.derniere_mesure_at = None   # None = mesure faite a l'instant
+        with DNP_PORT_LOCK, port_dnp_partage() as port_libre:
+            if not port_libre:
+                self.derniere_lecture = "occupe"
+                return None, None
             if not self.open():
                 return None, None
             try:
@@ -281,6 +314,15 @@ class _PrinterHandle:
                 counter = read_media_counter(self.dll, self.dll_name, self.h_port)
                 status = self.dll.GetStatus(self.h_port)
                 self.close()
+                if counter is not None and counter > 0:
+                    self.derniere_lecture = "ok"
+                elif counter is not None and status in STATUTS_VEILLE:
+                    # Compteur a 0 ET l'imprimante se dit au repos. Un 0 en
+                    # fin de rouleau (statut "Fin de papier") ou en erreur
+                    # n'est PAS une veille : la derniere valeur connue (1)
+                    # ferait alors accuser a tort la photo qui vient de
+                    # sortir (trouve en relecture).
+                    self.derniere_lecture = "veille"
                 return (
                     counter if counter is not None and counter > 0 else None,
                     status if status != 0x80000000 else None,
@@ -328,6 +370,19 @@ class PrinterCounterWatcher:
         # elles restent volontairement HORS de _resolved pour etre
         # reexaminees aux ticks suivants si le compteur redevient lisible.
         self._sans_preuve = set()
+        # v1.0.28.33 : dernier niveau de feuille attribue a un paiement (une
+        # feuille = un paiement, cf. phase 2). Reamorce au 1er tick depuis
+        # Supabase, pour qu'un redemarrage de l'agent au milieu d'une rafale
+        # ne redonne pas une feuille deja attribuee.
+        self._niveau_attribue = None
+        self._niveau_amorce = False
+        self._demarrage_utc = datetime.now(timezone.utc)
+        # Etat de la derniere lecture, pour la preuve en phase 4.
+        self._derniere_lecture = None
+        self._counter_now_at = None
+        self._veille_n = 0
+        self._trou = True
+        self._saut_en_attente = None
         # Callback declenche quand le compteur baisse (impression physique detectee)
         self._on_print_started = on_print_started
         # printer_events : derniere valeur de statut connue (pour detecter les
@@ -359,32 +414,95 @@ class PrinterCounterWatcher:
         # le meme referentiel sinon decalage de 2h (= CEST). Cf. Bug 4.
         now = datetime.now(timezone.utc)
 
+        self._derniere_lecture = getattr(self._printer, "derniere_lecture", None)
+
+        # v1.0.28.33 : SAUT = le compteur remonte (quelle que soit la hauteur)
+        # ou baisse de plus de MAX_DROP_PER_TICK d'un coup. Un saut isole est
+        # une lecture parasite : on l'ignore et on rend la derniere valeur
+        # sure. Confirme par SAUT_CONFIRMATIONS lectures consecutives au meme
+        # niveau (+/- 2), c'est un CHANGEMENT DE ROULEAU (neuf, entame remis,
+        # ou plus bas) ou une reprise apres un long trou : tout ce qui precede
+        # ne vaut plus, historique et niveau attribue repartent a zero.
+        #
+        # Avant : seule une remontee de plus de 100 etait vue comme un
+        # rouleau neuf (un rouleau entame remis a +50 laissait l'ancien
+        # niveau en place -> fausses alertes en serie), et une vraie baisse de
+        # plus de 20 gelait l'historique jusqu'au redemarrage de l'agent.
+        # Heure de la mesure : celle de Kapsule pour une valeur health.json.
+        mesure_at = getattr(self._printer, "derniere_mesure_at", None) or now
+        if counter is not None and self._history:
+            dernier = self._history[-1][1]
+            if counter > dernier or dernier - counter > MAX_DROP_PER_TICK:
+                attente = getattr(self, "_saut_en_attente", None)
+                # (valeur courante, nb de MESURES, 1re valeur, heure 1re
+                # mesure, heure derniere mesure). Une meme mesure health.json
+                # relue a chaque tick ne compte qu'une fois.
+                if attente and abs(attente[0] - counter) <= 2:
+                    n = attente[1] + (1 if mesure_at != attente[4] else 0)
+                    attente = (counter, n, attente[2], attente[3], mesure_at)
+                else:
+                    attente = (counter, 1, counter, mesure_at, mesure_at)
+                self._saut_en_attente = attente
+                if attente[1] < SAUT_CONFIRMATIONS:
+                    # Lecture non fiable : traitee comme "pas de lecture" (et
+                    # surtout pas comme un releve frais de l'ancienne valeur,
+                    # que la phase 4 prendrait pour une preuve).
+                    print(f"[PRINTER_COUNTER] saut non confirme {dernier}->{counter}, ignore")
+                    self._derniere_lecture = "saut"
+                    self._noter_lecture(None, now)
+                    return None
+                self._saut_en_attente = None
+                self._history.clear()
+                self._niveau_attribue = None
+                # Les paiements faits AVANT ce saut ont ete releves sur
+                # l'ancien rouleau / l'ancienne serie de valeurs : la phase 2
+                # les repart de la 1re valeur d'apres le saut, en tardifs.
+                self._saut_id = getattr(self, "_saut_id", 0) + 1
+                self._saut_valeur = attente[2]
+                # Coupure = heure de CONFIRMATION par l'agent, pas heure de la
+                # 1re mesure post-saut : sur Kapsule, un paiement peut tomber
+                # entre la mesure et la lecture du fichier, et etre releve sur
+                # l'ancien rouleau (trouve en relecture, fausse alerte).
+                self._saut_at = now
+                # On repart de la 1re valeur lue apres le saut (une feuille a
+                # pu sortir entre les deux lectures de confirmation).
+                self._history.append((attente[3], attente[2]))
+                try:
+                    import activity_logger as alog
+                    alog.log_generic(
+                        "PRINTER_COUNTER",
+                        f"changement de rouleau ou reprise : {dernier} -> {counter}, historique remis a zero",
+                    )
+                except Exception:
+                    pass
+            else:
+                self._saut_en_attente = None
+
         # Detecter baisse compteur = photo physiquement sortie
         drop = 0
         if counter is not None and self._history and counter < self._history[-1][1]:
             drop = self._history[-1][1] - counter
-            # Garde-fou : un drop trop gros est physiquement impossible
-            # (DS620 imprime ~10s/photo, on lit toutes les 3s). Cause typique :
-            # retour de veille ou lecture DLL aberrante apres un counter=0
-            # passe au travers du filtre. On ignore et on ne contamine pas
-            # l'historique (sinon le tick suivant repropage la fausse baisse).
-            if drop > MAX_DROP_PER_TICK:
-                print(
-                    f"[PRINTER_COUNTER] drop ignore = {drop} (>{MAX_DROP_PER_TICK}), "
-                    f"counter={counter}, last={self._history[-1][1]}"
-                )
-                return counter
             if self._on_print_started:
                 try:
                     self._on_print_started()
                 except Exception as e:
                     print(f"[PRINTER_COUNTER] on_print_started error: {e}")
 
-        if counter is not None:
-            self._history.append((now, counter))
+        self._noter_lecture(counter, mesure_at)
+        if counter is not None and (not self._history or mesure_at > self._history[-1][0]):
+            # Une meme mesure health.json relue a chaque tick n'est ajoutee
+            # qu'une fois, a l'heure ou Kapsule l'a faite.
+            self._history.append((mesure_at, counter))
             # Nettoyage > HISTORIQUE_MAX_S
             cutoff = now - timedelta(seconds=HISTORIQUE_MAX_S)
-            while self._history and self._history[0][0] < cutoff:
+            # v1.0.28.33 : on garde la DERNIERE entree plus vieille que le
+            # cutoff. Apres une longue periode sans lecture (veille RX1,
+            # impression Kapsule qui tient le port), c'est la valeur d'avant
+            # le trou : sans elle, _counter_at() ne trouve rien pour un
+            # paiement fait pendant le trou et feuilles_avant est pris sur
+            # counter_now, potentiellement APRES la sortie de sa propre
+            # feuille -> fausse alerte "photo non sortie".
+            while len(self._history) > 1 and self._history[1][0] < cutoff:
                 self._history.popleft()
 
         # printer_events : log d'evenement event-based pour la table d'historique
@@ -506,6 +624,76 @@ class PrinterCounterWatcher:
             except Exception:
                 pass
         return []
+
+    def _avant_tardif_set(self):
+        """Ids des tx dont feuilles_avant vient de counter_now (cf. phase 1).
+        Cree a la demande : les objets de test construits par __new__ n'ont
+        pas cet attribut."""
+        s = getattr(self, "_avant_tardif", None)
+        if s is None:
+            s = self._avant_tardif = set()
+        return s
+
+    def _noter_lecture(self, counter, mesure_at):
+        """Tient a jour, pour la phase 4 :
+          - _counter_now_at : heure de mesure de la valeur rendue ce tick ;
+          - _veille_n       : lectures 'veille' consecutives ;
+          - _trou           : au moins un tick sans lecture exploitable
+                              (port occupe, saut, inconnu) depuis la
+                              derniere vraie valeur."""
+        if counter is not None:
+            self._counter_now_at = mesure_at
+            self._veille_n = 0
+            self._trou = False
+            return
+        self._counter_now_at = None
+        if getattr(self, "_derniere_lecture", None) == "veille":
+            self._veille_n = getattr(self, "_veille_n", 0) + 1
+        else:
+            self._veille_n = 0
+            self._trou = True
+
+    def _est_tardif(self, tx, paiement_at):
+        """True si le feuilles_avant de cette tx n'est pas une preuve fiable :
+        pris sur counter_now (cf. phase 1), ou tx payee avant le demarrage de
+        ce process (le process precedent a pu le relever trop tard, et cette
+        information s'est perdue au redemarrage)."""
+        if tx["id"] in self._avant_tardif_set():
+            return True
+        # Paye avant un changement de rouleau confirme : releve sur l'ancien.
+        saut_at = getattr(self, "_saut_at", None)
+        if saut_at is not None and paiement_at < saut_at:
+            return True
+        demarrage = getattr(self, "_demarrage_utc", None)
+        return demarrage is not None and paiement_at < demarrage
+
+    def _amorcer_niveau_attribue(self):
+        """Une fois par vie du process : reprend le niveau de la derniere
+        feuille attribuee dans la fenetre TX_LOOKBACK_S. Sans ca, un agent
+        relance juste apres avoir valide le 2e paiement d'une rafale
+        pourrait redonner la meme feuille au 3e (cf. phase 2). Un echec ne
+        fait que revenir au comportement sans amorce."""
+        self._niveau_amorce = True
+        cutoff = (
+            datetime.now().astimezone() - timedelta(seconds=TX_LOOKBACK_S)
+        ).isoformat().replace("+", "%2B")
+        try:
+            r = supa.http_get(
+                f"{supa.SUPABASE_URL}/rest/v1/transactions"
+                f"?borne_id=eq.{self._borne_id}"
+                f"&impression_verifiee_papier=eq.true"
+                f"&feuilles_apres=not.is.null"
+                f"&paiement_at=gte.{cutoff}"
+                f"&order=paiement_at.desc&limit=1"
+                f"&select=feuilles_apres",
+                headers=supa.HEADERS, timeout=5,
+            )
+            if r.status_code == 200:
+                rows = r.json() or []
+                if rows and isinstance(rows[0].get("feuilles_apres"), int):
+                    self._niveau_attribue = rows[0]["feuilles_apres"]
+        except Exception:
+            pass
 
     def _patch(self, tx_id, data):
         try:
@@ -722,6 +910,10 @@ class PrinterCounterWatcher:
                     source = "history" if ref is not None else "counter_now"
                     if ref is None:
                         ref = counter_now
+                        # Releve possiblement pris APRES la sortie de la
+                        # feuille de cette tx : exemptee de la regle "une
+                        # feuille = un paiement" (cf. phase 2).
+                        self._avant_tardif_set().add(tx["id"])
                     ok = self._patch(tx["id"], {"feuilles_avant": ref})
                     tx["feuilles_avant"] = ref
                     # v1.0.28.26 : logger chaque snapshot pour tracer le bug 25/09
@@ -734,7 +926,9 @@ class PrinterCounterWatcher:
                         )
                     except Exception:
                         pass
-        elif parsed:
+        elif any(tx.get("feuilles_avant") is None for tx, _ in parsed):
+            # v1.0.28.33 : seulement s'il reste vraiment un releve a faire
+            # (sinon une ligne par tick pendant toute une veille).
             # v1.0.28.26 : phase 1 skip car counter_now=None (imprimante en
             # veille). Logger pour quantifier combien de fois on rate le
             # snapshot a cause du bug veille DS620.
@@ -748,33 +942,93 @@ class PrinterCounterWatcher:
             except Exception:
                 pass
 
-        # --- Phase 2 : combien de tx marquer (oldest first) ---
+        # --- Phase 2 : quelles tx marquer (oldest first) ---
+        # v1.0.28.33 : UNE FEUILLE = UN PAIEMENT, y compris d'un tick a
+        # l'autre. Chaque tx marquee consomme le niveau de feuille juste sous
+        # son point de depart, et _niveau_attribue retient le dernier niveau
+        # consomme : la tx suivante part au plus de ce niveau-la.
+        #
+        # Bug corrige (MB-50, 22/11/2026, carte ••2406) : 3 paiements, 2
+        # feuilles. Les paiements 2 et 3 avaient tous deux feuilles_avant=427
+        # (le 3e paye avant que la feuille du 2e sorte). La feuille 427->426
+        # a valide le 2e a un tick, puis le 3e au tick suivant : l'ancienne
+        # protection (compteur effectif) ne valait qu'a l'interieur d'un tick.
+        # Resultat : un paiement sans photo valide, aucune alerte.
+        #
+        # Attribution FIFO : si une photo manque, c'est la tx la plus recente
+        # qui est signalee. Le NOMBRE de photos manquantes est exact ; leur
+        # attribution a un paiement precis dans une rafale ne l'est pas
+        # forcement (rien ne relie une feuille a un paiement).
+        #
+        # Exception : une tx dont feuilles_avant a ete pris sur counter_now
+        # (pas d'historique au moment du paiement : redemarrage, veille) peut
+        # avoir ete relevee APRES la sortie de sa propre feuille. Lui imposer
+        # le niveau, ou lui laisser consommer un niveau, ferait accuser a tort
+        # le paiement suivant (cas trouve en relecture). Elle est donc
+        # validee sur sa baisse propre, sans toucher au niveau, sans bloquer
+        # les suivantes, et n'est JAMAIS accusee en phase 4. Au pire une
+        # alerte manquee, jamais une fausse. Memes regles pour une tx payee
+        # avant le demarrage de ce process (son feuilles_avant a pu etre pris
+        # tardivement par le process precedent) et pour une tx relevee sur
+        # l'ancien rouleau.
         to_mark = []
         if counter_now is not None:
+            if not getattr(self, "_niveau_amorce", True):
+                self._amorcer_niveau_attribue()
+            niveau = getattr(self, "_niveau_attribue", None)
+            # Le compteur au-dessus du niveau = rouleau change (une remontee
+            # parasite isolee n'arrive pas jusqu'ici : _tick_counter ne la
+            # rend qu'une fois confirmee). Les niveaux consommes ne valent plus.
+            if niveau is not None and counter_now > niveau:
+                niveau = None
+                self._niveau_attribue = None
             for tx, paiement_at in parsed:
                 feuilles_avant = tx.get("feuilles_avant")
                 if feuilles_avant is None:
                     break
-                # Compteur 'effectif' : decremente d'autant que de tx deja
-                # marquees dans CE tick. Quand plusieurs paiements en rafale
-                # ont le meme feuilles_avant, ca repartit la baisse globale
-                # une feuille a la fois sur les plus anciennes.
-                effective_counter = counter_now + len(to_mark)
-                baisse = feuilles_avant - effective_counter
-                if baisse >= 1:
-                    to_mark.append((tx, paiement_at))
+                saut_at = getattr(self, "_saut_at", None)
+                rebases = getattr(self, "_rebases", None)
+                if rebases is None:
+                    rebases = self._rebases = {}
+                deja = rebases.get(tx["id"])
+                if deja is not None and deja[0] == getattr(self, "_saut_id", None):
+                    # Reappliquee a chaque tick : si le PATCH a echoue, le
+                    # fetch ramene l'ancienne valeur.
+                    feuilles_avant = deja[1]
+                    tx["feuilles_avant"] = feuilles_avant
+                elif saut_at is not None and paiement_at < saut_at:
+                    # Paye avant un saut confirme (changement de rouleau, dans
+                    # un sens ou dans l'autre) : son releve ne vaut plus. On
+                    # repart de la 1re valeur d'apres le saut, en tardif :
+                    # jamais accusee, et elle ne consomme aucun niveau.
+                    feuilles_avant = self._saut_valeur
+                    tx["feuilles_avant"] = feuilles_avant
+                    self._patch(tx["id"], {"feuilles_avant": feuilles_avant})
+                    self._avant_tardif_set().add(tx["id"])
+                    rebases[tx["id"]] = (self._saut_id, feuilles_avant)
+                tardif = self._est_tardif(tx, paiement_at)
+                if niveau is None or tardif:
+                    depart = feuilles_avant
                 else:
-                    # Les tx suivantes (asc) auraient effective_counter encore
-                    # plus haut -> baisse encore plus negative -> break.
+                    depart = min(feuilles_avant, niveau)
+                feuilles_apres = depart - 1
+                if counter_now <= feuilles_apres:
+                    to_mark.append((tx, paiement_at, feuilles_apres))
+                    if not tardif:
+                        niveau = feuilles_apres
+                elif tardif:
+                    # Ne consomme aucun niveau : ne bloque pas les suivantes.
+                    continue
+                else:
+                    # FIFO : les suivantes partent d'un niveau <= a celui-ci.
                     break
+            if to_mark:
+                self._niveau_attribue = niveau
 
-        # --- Phase 3 : marquer to_mark avec feuilles_apres descendant ---
+        # --- Phase 3 : marquer to_mark ---
         # Plus ancienne = plus haute valeur (juste apres la 1ere impression).
-        # Plus recente = plus basse valeur (= counter_now actuel).
-        nb = len(to_mark)
         marked_ids = set()
-        for i, (tx, _) in enumerate(to_mark):
-            feuilles_apres = counter_now + (nb - 1 - i)
+        for tx, _, feuilles_apres in to_mark:
             self._patch(tx["id"], {
                 "feuilles_apres": feuilles_apres,
                 "impression_verifiee_papier": True,
@@ -783,8 +1037,11 @@ class PrinterCounterWatcher:
             })
             self._resolved.add(tx["id"])
             marked_ids.add(tx["id"])
-            import activity_logger as alog
-            alog.log_tpe_confirmation(tx["id"])
+            try:
+                import activity_logger as alog
+                alog.log_tpe_confirmation(tx["id"])
+            except Exception:
+                pass
             print(
                 f"[PRINTER_COUNTER] Impression verifiee {tx['id'][:8]} "
                 f"({tx.get('feuilles_avant')}->{feuilles_apres})"
@@ -810,9 +1067,36 @@ class PrinterCounterWatcher:
                 # sur la derniere valeur connue de l'historique. Si on a
                 # vraiment rien (process qui vient de demarrer), on omet la
                 # cle plutot que d'ecrire null.
-                last_known = counter_now
-                if last_known is None and self._history:
+                # v1.0.28.33 : la preuve doit etre un releve pris APRES la
+                # deadline. Une valeur d'historique anterieure (imprimante
+                # illisible a ce tick, typiquement parce que Kapsule tient le
+                # port pendant qu'il imprime CETTE photo) ne prouve rien : la
+                # feuille peut sortir la seconde d'apres.
+                deadline = paiement_at + timedelta(seconds=FENETRE_VERIFICATION_S)
+                # counter_now ne vaut preuve que s'il a ete MESURE apres la
+                # deadline (une valeur health.json peut dater d'avant).
+                mesure_at = getattr(self, "_counter_now_at", None)
+                last_known = None
+                if counter_now is not None and (mesure_at is None or mesure_at >= deadline):
+                    last_known = counter_now
+                # Exception : imprimante endormie (port ouvert, compteur a 0,
+                # statut "au repos") depuis au moins 60 s, SANS trou de lecture depuis la
+                # derniere vraie valeur. Elle n'imprime pas : cette valeur
+                # reste valable (photo jamais envoyee sur une RX1 rendormie).
+                endormie = (
+                    getattr(self, "_derniere_lecture", None) == "veille"
+                    and getattr(self, "_veille_n", 0) >= VEILLE_LECTURES_MIN
+                    and not getattr(self, "_trou", True)
+                    # Derniere valeur trop basse pour couvrir les paiements
+                    # en attente = fin de rouleau probable, pas une veille.
+                    and self._history and self._history[-1][1] > len(parsed)
+                )
+                if last_known is None and counter_now is None and self._history and (
+                        self._history[-1][0] >= deadline or endormie):
                     last_known = self._history[-1][1]
+                # feuilles_avant pas fiable (cf. _est_tardif) : rien a comparer.
+                if self._est_tardif(tx, paiement_at):
+                    last_known = None
 
                 # PAS DE PREUVE, PAS D'ACCUSATION.
                 # Jusqu'ici, faute de compteur on accusait quand meme : on
@@ -844,7 +1128,8 @@ class PrinterCounterWatcher:
                                 "PRINTER_COUNTER",
                                 f"phase4 SANS PREUVE tx={tx_id[:8]} "
                                 f"deadline depassee de {ecart-FENETRE_VERIFICATION_S:.0f}s "
-                                f"mais aucun compteur lu -> pas d'alerte",
+                                f"mais pas de releve fiable (aucun releve apres "
+                                f"la deadline, ou feuilles_avant tardif) -> pas d'alerte",
                             )
                         except Exception:
                             pass

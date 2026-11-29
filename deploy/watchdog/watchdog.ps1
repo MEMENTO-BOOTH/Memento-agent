@@ -33,6 +33,19 @@ if (-not $mutex.WaitOne(0, $false)) {
     exit
 }
 
+# v1.0.28.33 : retire les variables internes PyInstaller heritees.
+# Bug 18/11/2026 (MB-37 Barrilet + 6 bornes) : lors d'une mise a jour, ce
+# watchdog est relance par l'installeur, lui-meme lance par l'agent. Il
+# heritait donc de _PYI_ARCHIVE_FILE / _PYI_APPLICATION_HOME_DIR de l'ancien
+# agent, et chaque MementoAgent.exe qu'il demarrait cherchait python314.dll
+# dans le _MEI de l'ancien agent (supprime) -> "Failed to load Python DLL"
+# a chaque relance, agent mort jusqu'au redemarrage du PC.
+# Doit rester AVANT tout Start-Agent. Voir aussi process_env.py.
+$pyiVarsNettoyees = @(Get-ChildItem Env: | Where-Object { $_.Name -like '_PYI_*' -or $_.Name -eq '_MEIPASS2' } | ForEach-Object { $_.Name })
+foreach ($v in $pyiVarsNettoyees) {
+    Remove-Item -LiteralPath "Env:$v" -ErrorAction SilentlyContinue
+}
+
 $agentDir = Join-Path $env:LOCALAPPDATA "MementoAgent"
 $agentExe = Join-Path $agentDir "MementoAgent.exe"
 $alertesLog = Join-Path $agentDir "alertes.log"
@@ -233,7 +246,10 @@ function Test-CircuitBreakerOpen {
 }
 
 
-Write-WatchdogLog "=== Watchdog v1.0.28.28 demarre (check ${checkIntervalSec}s, grace ${graceDelaySec}s, max ${maxRestartsPerHour} restarts/h) ==="
+Write-WatchdogLog "=== Watchdog v1.0.28.33 demarre (check ${checkIntervalSec}s, grace ${graceDelaySec}s, max ${maxRestartsPerHour} restarts/h) ==="
+if ($pyiVarsNettoyees.Count -gt 0) {
+    Write-WatchdogLog "Environnement herite de l'agent nettoye: $($pyiVarsNettoyees -join ', ')"
+}
 Invoke-MeiCleanup
 $lastMeiCleanupTs = Get-Date
 

@@ -203,7 +203,7 @@ def test_kapsule_health_json_prioritaire():
 
     h = printer_counter._PrinterHandle()
     with patch("monitoring.photo_app.is_kapsule_borne", return_value=True), \
-         patch("monitoring.kapsule_printer.read_media_counter", return_value=127), \
+         patch("monitoring.kapsule_printer.read_media_counter_mesure", return_value=(127, None)), \
          patch("monitoring.dnp_dll.load_dll", side_effect=fake_load), \
          patch.object(h, "open", side_effect=AssertionError("open() INTERDIT sur Kapsule")):
         counter, status = h.read_counter_and_status()
@@ -229,7 +229,7 @@ def test_kapsule_ds620_health_json_muet_reste_silencieux():
     with patch.dict(sys.modules, {"winreg": _fake_registry(
             [("DP-DS620", "USB001", "DP-DS620")])}), \
          patch("monitoring.photo_app.is_kapsule_borne", return_value=True), \
-         patch("monitoring.kapsule_printer.read_media_counter", return_value=None), \
+         patch("monitoring.kapsule_printer.read_media_counter_mesure", return_value=(None, None)), \
          patch("monitoring.dnp_dll.load_dll", side_effect=fake_load), \
          patch("monitoring.printer_counter.platform.system", return_value="Windows"):
         counter, status = h.read_counter_and_status()
@@ -257,7 +257,7 @@ def test_kapsule_rx1_health_json_muet_lit_le_port():
     with patch.dict(sys.modules, {"winreg": _fake_registry(
             [("DS-RX1", "USB003", "DS-RX1")])}), \
          patch("monitoring.photo_app.is_kapsule_borne", return_value=True), \
-         patch("monitoring.kapsule_printer.read_media_counter", return_value=None), \
+         patch("monitoring.kapsule_printer.read_media_counter_mesure", return_value=(None, None)), \
          patch("monitoring.dnp_dll.load_dll", side_effect=fake_load), \
          patch("monitoring.printer_counter.platform.system", return_value="Windows"):
         counter, status = h.read_counter_and_status()
