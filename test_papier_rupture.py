@@ -134,5 +134,71 @@ class TestRuptureTroisFeuilles(unittest.TestCase):
         self.assertFalse(_fin_papier(c))
 
 
+
+class TestRuptureRX1BoutEnBout(unittest.TestCase):
+    """RX1 du parc Ohlain (MB-50) : lecture REELLE par le collecteur
+    (CyStat64, GetMediaCounter_R) puis decision d'alerte."""
+
+    RX1 = [("DS-RX1", "USB003", "DS-RX1")]
+
+    def setUp(self):
+        am._papier_rupture_ticks = 0
+        am._dernier_code_non_interprete = None
+
+    def _lire(self, dll):
+        from test_rx1_dll_selection import _run_collector
+        return _run_collector(self.RX1, load_result=lambda name: dll, is_kapsule=True)
+
+    def _verdict(self, lecture, ouvertes=()):
+        creees, resolus = [], []
+        donnees = dict(lecture, appareil_connecte=True, dslrbooth_running=True,
+                       cash_interface_running=True, disque_libre_go=100.0, ssid_wifi="w")
+        with patch.object(am, "verifier_kapsule_heartbeat"),              patch("monitoring.photo_app.is_kapsule_borne", return_value=True),              patch.object(am, "_est_dans_horaires", return_value=True),              patch.object(am, "_alerte_deja_ouverte", side_effect=lambda b, t: t in ouvertes),              patch.object(am, "_creer_alerte",
+                          side_effect=lambda bid, t, cat, msg, grav: creees.append((t, grav))),              patch.object(am, "_resoudre_alertes",
+                          side_effect=lambda bid, types: resolus.extend(types)):
+            am.verifier_alertes("mb-50", "parc ohlain", donnees)
+        return creees, resolus
+
+    def test_rx1_trois_feuilles_rupture(self):
+        from test_rx1_dll_selection import FakeDLL
+        lecture = self._lire(FakeDLL("CyStat64.dll", counter=53, counter_r=3))
+        self.assertEqual(lecture["feuilles_restantes"], 3)
+        self.assertEqual(lecture["imprimante_dll"], "CyStat64.dll")
+        self._verdict(lecture)
+        creees, _ = self._verdict(lecture)
+        self.assertIn(("fin_papier", "critique"), creees)
+
+    def test_rx1_repli_sans_getmediacounter_r(self):
+        """Repli sur GetMediaCounter : l'offset (50) est retire, la rupture
+        part quand meme a 3 feuilles."""
+        from test_rx1_dll_selection import FakeDLL
+        dll = FakeDLL("CyStat64.dll", counter=53)
+        del dll.GetMediaCounter_R
+        lecture = self._lire(dll)
+        self.assertEqual(lecture["feuilles_restantes"], 3)
+        self._verdict(lecture)
+        creees, _ = self._verdict(lecture)
+        self.assertIn(("fin_papier", "critique"), creees)
+
+    def test_rx1_repli_sans_offset_pas_de_faux_compteur(self):
+        from test_rx1_dll_selection import FakeDLL
+        dll = FakeDLL("CyStat64.dll", counter=53)
+        del dll.GetMediaCounter_R
+        del dll.GetMediaCountOffset
+        self.assertIsNone(self._lire(dll)["feuilles_restantes"])
+
+    def test_rx1_nouveau_rouleau_leve_la_rupture(self):
+        from test_rx1_dll_selection import FakeDLL
+        lecture = self._lire(FakeDLL("CyStat64.dll", counter=750, counter_r=700))
+        _, resolus = self._verdict(lecture, ouvertes=("fin_papier",))
+        self.assertIn("fin_papier", resolus)
+
+    def test_rx1_endormie_a_zero_garde_la_rupture(self):
+        from test_rx1_dll_selection import FakeDLL
+        lecture = self._lire(FakeDLL("CyStat64.dll", counter=50, counter_r=0))
+        _, resolus = self._verdict(lecture, ouvertes=("fin_papier",))
+        self.assertNotIn("fin_papier", resolus)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

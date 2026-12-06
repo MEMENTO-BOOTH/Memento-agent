@@ -578,6 +578,7 @@ def verifier_alertes(borne_id, nom_lieu, donnees):
     # statut normal ; ce 0 ne doit pas lever une rupture posee a 3 feuilles
     # (sinon la borne rouvre, puis rupture + nouveau SMS a chaque reveil).
     garder_fin_papier = feuilles is not None and feuilles <= SEUIL_PAPIER_RUPTURE
+    fin_papier_deja_resolue = False
     if status and codes_fiables and status in CODES_NORMAUX:
         a_resoudre = [
             "bourrage_papier", "fin_papier", "fin_ruban", "erreur_ruban",
@@ -586,6 +587,8 @@ def verifier_alertes(borne_id, nom_lieu, donnees):
         ]
         if garder_fin_papier:
             a_resoudre.remove("fin_papier")
+        else:
+            fin_papier_deja_resolue = True
         _resoudre_alertes(borne_id, a_resoudre)
 
     # ══════════════════════════════════════════════
@@ -619,7 +622,8 @@ def verifier_alertes(borne_id, nom_lieu, donnees):
         # Rouleau change : on leve la rupture si elle venait du compteur.
         # Si l'imprimante dit encore "Fin de papier" (0x10008), le bloc des
         # codes DNP ci-dessus la recree au meme tick.
-        if not (status == 0x10008 and codes_fiables):
+        # (Deja fait ci-dessus si le statut etait normal : pas de 2e requete.)
+        if not (status == 0x10008 and codes_fiables) and not fin_papier_deja_resolue:
             _resoudre_alertes(borne_id, ["fin_papier"])
 
     # ══════════════════════════════════════════════

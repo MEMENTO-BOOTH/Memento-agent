@@ -82,6 +82,21 @@ MEDIA_COUNTER_FUNC = {
 _DEFAULT_MEDIA_COUNTER_FUNC = "GetMediaCounter"
 
 
+def _lire_offset(dll, h_port):
+    """GetMediaCountOffset (RX1), ou None s'il n'existe pas ou echoue."""
+    import ctypes
+    fn = getattr(dll, "GetMediaCountOffset", None)
+    if fn is None:
+        return None
+    try:
+        fn.argtypes = [ctypes.c_int]
+        fn.restype = ctypes.c_int
+        val = fn(h_port)
+        return val if val >= 0 else None
+    except Exception:
+        return None
+
+
 def read_media_counter(dll, dll_name, h_port):
     """Lit le nombre de feuilles restantes avec la fonction propre au modele.
 
@@ -108,15 +123,19 @@ def read_media_counter(dll, dll_name, h_port):
         except Exception:
             continue
         if fn_name != attendue:
-            # Le repli vaut mieux que pas de compteur du tout, mais sur une
-            # RX1 il publie 480 au lieu de 430 : l'alerte papier bas (seuil
-            # 50) partirait 50 tirages trop tard. Ca ne doit pas se produire
-            # en silence.
+            # v1.0.28.35 : sur une RX1, GetMediaCounter = GetMediaCounter_R +
+            # GetMediaCountOffset (mesure MB-50 : 480 = 430 + 50). Publier le
+            # brut decalait de 50 feuilles le papier bas ET empechait l'ecran
+            # de rupture a 3 feuilles de jamais se declencher. On retire donc
+            # l'offset ; s'il est illisible, pas de compteur plutot qu'un faux.
+            offset = _lire_offset(dll, h_port)
+            corrige = val - offset if offset is not None and val is not None and val > 0 else None
             _log_echec(
                 f"{dll_name}:{attendue}",
                 f"{attendue} indisponible sur {dll_name}, repli sur {fn_name} "
-                f"-> compteur potentiellement errone ({val})",
+                f"({val}) - offset {offset} -> {corrige}",
             )
+            return corrige
         return val
     return None
 
