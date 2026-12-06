@@ -6,6 +6,11 @@ ALERTE_CHECK_INTERVAL = 30
 
 # Seuils d'alertes
 SEUIL_PAPIER_BAS = 50        # feuilles
+# v1.0.28.34 : a partir de ce nombre de feuilles restantes (inclus), alerte
+# critique "fin_papier" + ecran de rupture, sans attendre que l'imprimante
+# soit vide (statut DNP 0x10008). Evite qu'un client paie pour un tirage qui
+# ne sortira pas en entier.
+SEUIL_PAPIER_RUPTURE = 3     # feuilles
 SEUIL_DISQUE_BAS = 5.0       # Go
 SEUIL_DISQUE_PLEIN = 1.0     # Go
 SEUIL_HORS_LIGNE_MIN = 5     # minutes sans heartbeat

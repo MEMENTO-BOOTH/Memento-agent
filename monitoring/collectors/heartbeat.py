@@ -32,7 +32,7 @@ def _lire_imprimante_safe():
     dernier resultat connu pour ne pas declencher de fausses alertes."""
     f = _PRINTER_PENDING[0]
     if f is not None and not f.done():
-        return _PRINTER_LAST_OK[0] or _PRINTER_NULL.copy()
+        return _rejouee(_PRINTER_LAST_OK[0])
     new_f = _PRINTER_EXEC.submit(lire_imprimante)
     _PRINTER_PENDING[0] = new_f
     try:
@@ -40,11 +40,21 @@ def _lire_imprimante_safe():
         _PRINTER_LAST_OK[0] = result
         return result
     except concurrent.futures.TimeoutError:
-        return _PRINTER_LAST_OK[0] or _PRINTER_NULL.copy()
+        return _rejouee(_PRINTER_LAST_OK[0])
     except PortOccupeParKapsule:
         return _lecture_pendant_impression_kapsule()
     except Exception:
-        return _PRINTER_LAST_OK[0] or _PRINTER_NULL.copy()
+        return _rejouee(_PRINTER_LAST_OK[0])
+
+
+def _rejouee(lecture):
+    """Copie d'une lecture precedente, marquee comme REJOUEE (v1.0.28.34) :
+    rien n'a ete lu ce cycle-ci. alertes_monitor ne doit pas la compter comme
+    une seconde preuve (confirmation de la rupture a 3 feuilles). La clef est
+    retiree du payload heartbeat."""
+    res = dict(lecture) if lecture else _PRINTER_NULL.copy()
+    res["_lecture_rejouee"] = True
+    return res
 
 
 def _lecture_pendant_impression_kapsule():
@@ -59,10 +69,7 @@ def _lecture_pendant_impression_kapsule():
     alerte critique (IMPRIMANTE_DECONNECT_CONFIRMATION_TICKS = 2) sans
     deuxieme preuve. Statut None = ni alerte, ni resolution."""
     from ..alertes.constants import CODES_NORMAUX
-    derniere = _PRINTER_LAST_OK[0]
-    if not derniere:
-        return _PRINTER_NULL.copy()
-    res = dict(derniere)
+    res = _rejouee(_PRINTER_LAST_OK[0])
     if res.get("imprimante_statut_code") not in CODES_NORMAUX:
         res["imprimante_statut"] = None
         res["imprimante_statut_code"] = None
@@ -124,7 +131,8 @@ def envoyer_heartbeat(borne_id, donnees):
     # imprimante_dll : ajoute en v1.0.28.30, sert uniquement a alertes_monitor
     # pour savoir si les codes de statut remontes sont ceux d'un modele valide
     # en production. Pas de colonne Supabase, donc a exclure comme les autres.
-    exclure = {"imprimante_statut_code", "wifi_speed_mbps", "wifi_qualite", "nom_imprimante", "imprimante_dll"}
+    # _lecture_rejouee (v1.0.28.34) : marqueur interne pour alertes_monitor.
+    exclure = {"imprimante_statut_code", "wifi_speed_mbps", "wifi_qualite", "nom_imprimante", "imprimante_dll", "_lecture_rejouee"}
     data = {k: v for k, v in donnees.items() if k not in exclure}
     data["borne_id"] = borne_id
     data["timestamp"] = datetime.now().astimezone().isoformat()

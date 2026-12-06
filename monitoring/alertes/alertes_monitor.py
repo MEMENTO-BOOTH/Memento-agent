@@ -20,7 +20,7 @@ def set_on_alerte_critique(callback):
     _on_alerte_critique = callback
 from .constants import (
     ALERTES_CRITIQUES, ALERTES_WARNING, CODES_NORMAUX,
-    SEUIL_ERREUR_MECANIQUE, SEUIL_PAPIER_BAS,
+    SEUIL_ERREUR_MECANIQUE, SEUIL_PAPIER_BAS, SEUIL_PAPIER_RUPTURE,
     SEUIL_DISQUE_BAS, SEUIL_DISQUE_PLEIN,
     TOUS_TYPES_ALERTES,
 )
@@ -96,6 +96,10 @@ _alertes_cache_loaded = False
 # Maintenant on attend N ticks confirmes avant de creer l'alerte.
 _imprimante_disconnect_ticks = 0
 IMPRIMANTE_DECONNECT_CONFIRMATION_TICKS = 2
+# v1.0.28.34 : heartbeats consecutifs a <= SEUIL_PAPIER_RUPTURE feuilles avant
+# de declencher la rupture (une lecture parasite ne bloque pas la borne).
+_papier_rupture_ticks = 0
+PAPIER_RUPTURE_CONFIRMATION_TICKS = 2
 
 # Dernier code de statut non interprete deja journalise. Evite de reecrire la
 # meme ligne a chaque heartbeat quand le code est stable (~1 400/jour sinon).
@@ -469,7 +473,9 @@ def verifier_alertes(borne_id, nom_lieu, donnees):
     print(f"  [ALERTES] status=0x{status:X}, feuilles={feuilles}" if status else f"  [ALERTES] status=None, feuilles={feuilles}")
 
     # Si le bar est fermé → aucune alerte (tout est éteint, c'est normal)
+    global _papier_rupture_ticks
     if not _est_dans_horaires(borne_id):
+        _papier_rupture_ticks = 0
         return
 
     # ══════════════════════════════════════════════
@@ -564,12 +570,57 @@ def verifier_alertes(borne_id, nom_lieu, donnees):
     # Statut normal → résoudre les alertes imprimante.
     # Gardé aussi : resoudre une alerte sur la foi d'un code qu'on ne sait pas
     # lire reviendrait a effacer une vraie panne.
+    # v1.0.28.34 : sauf "fin_papier" tant qu'il reste <= SEUIL_PAPIER_RUPTURE
+    # feuilles. A 3 feuilles l'imprimante est "En veille" (code normal) :
+    # sans cette exception elle resoudrait aussitot l'alerte creee plus bas.
+    papier_quasi_vide = feuilles is not None and 0 < feuilles <= SEUIL_PAPIER_RUPTURE
+    # 0 inclus pour la NON-resolution : une DS620 endormie lit 0 avec un
+    # statut normal ; ce 0 ne doit pas lever une rupture posee a 3 feuilles
+    # (sinon la borne rouvre, puis rupture + nouveau SMS a chaque reveil).
+    garder_fin_papier = feuilles is not None and feuilles <= SEUIL_PAPIER_RUPTURE
     if status and codes_fiables and status in CODES_NORMAUX:
-        _resoudre_alertes(borne_id, [
+        a_resoudre = [
             "bourrage_papier", "fin_papier", "fin_ruban", "erreur_ruban",
             "capot_ouvert", "bac_chutes_plein", "erreur_mecanique", "erreur_donnees",
             "surchauffe",
-        ])
+        ]
+        if garder_fin_papier:
+            a_resoudre.remove("fin_papier")
+        _resoudre_alertes(borne_id, a_resoudre)
+
+    # ══════════════════════════════════════════════
+    # 1b. PAPIER QUASI VIDE (<= SEUIL_PAPIER_RUPTURE feuilles) -> RUPTURE
+    # ══════════════════════════════════════════════
+    # v1.0.28.34 : demande exploitation. On bloque la borne a 3 feuilles au
+    # lieu d'attendre 0 (le statut DNP "Fin de papier" ne tombe qu'une fois
+    # le rouleau vide). Meme type que la fin de papier DNP : meme ecran de
+    # rupture, meme SMS, meme libelle dashboard.
+    # 0 est exclu : une DS620 en veille peut lire 0, ce n'est pas une preuve
+    # (un vrai rouleau vide est couvert par le statut 0x10008 ci-dessus).
+    # Fonde sur le compteur, pas sur les codes : vaut aussi pour la RX1.
+    # Seuls de VRAIS releves comptent pour la confirmation : une lecture
+    # rejouee par le heartbeat (DLL lente, port tenu par Kapsule) n'est pas
+    # une seconde preuve. Compteur inconnu ou a 0 = on repart de zero.
+    # (_papier_rupture_ticks est declare global en tete de la fonction.)
+    rejouee = bool(donnees.get("_lecture_rejouee"))
+    if papier_quasi_vide and rejouee:
+        pass
+    elif papier_quasi_vide:
+        _papier_rupture_ticks += 1
+        if _papier_rupture_ticks >= PAPIER_RUPTURE_CONFIRMATION_TICKS:
+            if not _alerte_deja_ouverte(borne_id, "fin_papier"):
+                _creer_alerte(borne_id, "fin_papier", "imprimante",
+                              f"Plus que {feuilles} feuille(s) sur {bar}. Rouleau à changer.",
+                              "critique")
+    elif feuilles is None or feuilles <= 0:
+        _papier_rupture_ticks = 0
+    elif feuilles > SEUIL_PAPIER_RUPTURE:
+        _papier_rupture_ticks = 0
+        # Rouleau change : on leve la rupture si elle venait du compteur.
+        # Si l'imprimante dit encore "Fin de papier" (0x10008), le bloc des
+        # codes DNP ci-dessus la recree au meme tick.
+        if not (status == 0x10008 and codes_fiables):
+            _resoudre_alertes(borne_id, ["fin_papier"])
 
     # ══════════════════════════════════════════════
     # 2. PAPIER BAS (< 50 feuilles)

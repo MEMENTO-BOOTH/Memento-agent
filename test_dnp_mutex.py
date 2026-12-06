@@ -119,6 +119,7 @@ class TestEffetsCoteAgent(unittest.TestCase):
         derniere = {"imprimante_statut": "En veille", "imprimante_statut_code": 0x10001,
                     "feuilles_restantes": 422}
         res = self._heartbeat_pendant_impression(derniere)
+        self.assertTrue(res.pop("_lecture_rejouee"), "marquee comme rejouee (v1.0.28.34)")
         self.assertEqual(res, derniere, "port occupe != imprimante deconnectee")
         self.assertIsNot(res, derniere, "le cache ne doit pas etre partage")
 
