@@ -10,7 +10,7 @@ SEUIL_PAPIER_BAS = 50        # feuilles
 # critique "fin_papier" + ecran de rupture, sans attendre que l'imprimante
 # soit vide (statut DNP 0x10008). Evite qu'un client paie pour un tirage qui
 # ne sortira pas en entier.
-SEUIL_PAPIER_RUPTURE = 3     # feuilles
+SEUIL_PAPIER_RUPTURE = 5     # feuilles (3 en v1.0.28.34, 5 depuis v1.0.28.36)
 SEUIL_DISQUE_BAS = 5.0       # Go
 SEUIL_DISQUE_PLEIN = 1.0     # Go
 SEUIL_HORS_LIGNE_MIN = 5     # minutes sans heartbeat

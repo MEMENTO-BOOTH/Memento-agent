@@ -571,11 +571,11 @@ def verifier_alertes(borne_id, nom_lieu, donnees):
     # Gardé aussi : resoudre une alerte sur la foi d'un code qu'on ne sait pas
     # lire reviendrait a effacer une vraie panne.
     # v1.0.28.34 : sauf "fin_papier" tant qu'il reste <= SEUIL_PAPIER_RUPTURE
-    # feuilles. A 3 feuilles l'imprimante est "En veille" (code normal) :
+    # feuilles. A ce seuil l'imprimante est "En veille" (code normal) :
     # sans cette exception elle resoudrait aussitot l'alerte creee plus bas.
     papier_quasi_vide = feuilles is not None and 0 < feuilles <= SEUIL_PAPIER_RUPTURE
     # 0 inclus pour la NON-resolution : une DS620 endormie lit 0 avec un
-    # statut normal ; ce 0 ne doit pas lever une rupture posee a 3 feuilles
+    # statut normal ; ce 0 ne doit pas lever une rupture posee au seuil
     # (sinon la borne rouvre, puis rupture + nouveau SMS a chaque reveil).
     garder_fin_papier = feuilles is not None and feuilles <= SEUIL_PAPIER_RUPTURE
     fin_papier_deja_resolue = False
@@ -594,7 +594,7 @@ def verifier_alertes(borne_id, nom_lieu, donnees):
     # ══════════════════════════════════════════════
     # 1b. PAPIER QUASI VIDE (<= SEUIL_PAPIER_RUPTURE feuilles) -> RUPTURE
     # ══════════════════════════════════════════════
-    # v1.0.28.34 : demande exploitation. On bloque la borne a 3 feuilles au
+    # v1.0.28.34 : demande exploitation. On bloque la borne a SEUIL_PAPIER_RUPTURE (5) feuilles au
     # lieu d'attendre 0 (le statut DNP "Fin de papier" ne tombe qu'une fois
     # le rouleau vide). Meme type que la fin de papier DNP : meme ecran de
     # rupture, meme SMS, meme libelle dashboard.

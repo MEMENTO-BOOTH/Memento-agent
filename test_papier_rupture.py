@@ -1,4 +1,4 @@
-"""Tests v1.0.28.34 : ecran de rupture a 3 feuilles restantes (au lieu de 0).
+"""Tests v1.0.28.34/36 : ecran de rupture a SEUIL_PAPIER_RUPTURE (5) feuilles restantes (au lieu de 0).
 
 Exerce le vrai alertes_monitor.verifier_alertes(), Supabase mocke.
 """
@@ -65,9 +65,14 @@ class TestRuptureTroisFeuilles(unittest.TestCase):
         c, _ = _heartbeat(1)
         self.assertTrue(_fin_papier(c))
 
-    def test_quatre_feuilles_pas_de_rupture(self):
-        _heartbeat(4)
-        c, _ = _heartbeat(4)
+    def test_cinq_feuilles_rupture(self):
+        _heartbeat(5)
+        c, _ = _heartbeat(5)
+        self.assertTrue(_fin_papier(c), "5 feuilles = seuil inclus")
+
+    def test_six_feuilles_pas_de_rupture(self):
+        _heartbeat(6)
+        c, _ = _heartbeat(6)
         self.assertFalse(_fin_papier(c))
 
     def test_zero_ne_compte_pas(self):
